@@ -180,7 +180,7 @@ class OrderController extends Controller
             DB::transaction(function () use ($order, $response) {
                 $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
                 if ($locked->provider_status !== 'submission_in_progress' || $locked->provider_order_id !== null) {
-                    throw new \\RuntimeException('Supplier retry claim changed unexpectedly.');
+                    throw new \RuntimeException('Supplier retry claim changed unexpectedly.');
                 }
 
                 $locked->update([
@@ -188,7 +188,7 @@ class OrderController extends Controller
                     'provider_status' => 'Submitted',
                     'provider_submitted_at' => now(),
                     'status' => 'processing',
-                    'notes' => trim(($locked->notes ? $locked->notes . "\\n" : '')
+                    'notes' => trim(($locked->notes ? $locked->notes . "\n" : '')
                         . 'Admin-confirmed retry submitted to SMM Center. Provider order ID: ' . $response['order']),
                 ]);
             });
@@ -198,14 +198,18 @@ class OrderController extends Controller
             // If SMM Center returned an ID, do not reopen the retry control:
             // the supplier may have accepted the order even if local persistence failed.
             if (!is_array($response) || !isset($response['order'])) {
-                Order::query()
+                $failed = Order::query()
                     ->whereKey($order->id)
                     ->whereNull('provider_order_id')
                     ->where('provider_status', 'submission_in_progress')
-                    ->update([
-                        'provider_status' => 'submission_failed_review_required',
-                        'notes' => DB::raw("TRIM(CONCAT(COALESCE(notes, ''), '\\nRetry submission could not be confirmed. Check SMM Center history before another attempt.'))"),
-                    ]);
+                    ->first();
+
+                if ($failed) {
+                    $failed->provider_status = 'submission_failed_review_required';
+                    $failed->notes = trim(($failed->notes ? $failed->notes . "\n" : '')
+                        . 'Retry submission could not be confirmed. Check SMM Center history before another attempt.');
+                    $failed->save();
+                }
             }
 
             report($exception);

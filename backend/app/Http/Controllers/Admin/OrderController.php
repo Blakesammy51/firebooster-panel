@@ -123,6 +123,97 @@ class OrderController extends Controller
         }
     }
 
+
+    public function retryFailedSubmission(Request $request, Order $order, SmmCenterClient $client): RedirectResponse
+    {
+        $request->validate([
+            'confirm_supplier_absent' => ['required', 'accepted'],
+        ]);
+
+        $order->load('service');
+
+        if ($order->service->provider !== 'smm_center'
+            || !is_numeric($order->service->provider_service_id)) {
+            return back()->withErrors(['provider' => 'This order is not linked to a valid SMM Center service.']);
+        }
+
+        if ($order->provider_order_id !== null
+            || $order->provider_status !== 'submission_failed_review_required'
+            || $order->status !== 'pending') {
+            return back()->withErrors(['provider' => 'Only pending orders locked for submission review, with no supplier order ID, can be retried.']);
+        }
+
+        $paymentConfirmed = WalletTransaction::query()
+            ->where('user_id', $order->user_id)
+            ->where('type', 'order_payment')
+            ->where('status', 'completed')
+            ->where('currency', 'NGN')
+            ->where('reference', 'ORDER-' . $order->id)
+            ->exists();
+
+        if (!$paymentConfirmed) {
+            return back()->withErrors(['provider' => 'A completed NGN wallet payment could not be verified. Retry is blocked.']);
+        }
+
+        // Claim only the exact review state. This makes retries single-use and
+        // prevents concurrent admin clicks or automated submission from racing.
+        $claimed = Order::query()
+            ->whereKey($order->id)
+            ->whereNull('provider_order_id')
+            ->where('provider_status', 'submission_failed_review_required')
+            ->where('status', 'pending')
+            ->update(['provider_status' => 'submission_in_progress']);
+
+        if ($claimed !== 1) {
+            return back()->withErrors(['provider' => 'This order is already being processed or its review state changed.']);
+        }
+
+        $response = null;
+
+        try {
+            $response = $client->addOrder(
+                (int) $order->service->provider_service_id,
+                $order->target_url,
+                (int) $order->quantity
+            );
+
+            DB::transaction(function () use ($order, $response) {
+                $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+                if ($locked->provider_status !== 'submission_in_progress' || $locked->provider_order_id !== null) {
+                    throw new \\RuntimeException('Supplier retry claim changed unexpectedly.');
+                }
+
+                $locked->update([
+                    'provider_order_id' => (string) $response['order'],
+                    'provider_status' => 'Submitted',
+                    'provider_submitted_at' => now(),
+                    'status' => 'processing',
+                    'notes' => trim(($locked->notes ? $locked->notes . "\\n" : '')
+                        . 'Admin-confirmed retry submitted to SMM Center. Provider order ID: ' . $response['order']),
+                ]);
+            });
+
+            return back()->with('status', 'Order #' . $order->id . ' was submitted to SMM Center. Provider order ID: ' . $response['order']);
+        } catch (Throwable $exception) {
+            // If SMM Center returned an ID, do not reopen the retry control:
+            // the supplier may have accepted the order even if local persistence failed.
+            if (!is_array($response) || !isset($response['order'])) {
+                Order::query()
+                    ->whereKey($order->id)
+                    ->whereNull('provider_order_id')
+                    ->where('provider_status', 'submission_in_progress')
+                    ->update([
+                        'provider_status' => 'submission_failed_review_required',
+                        'notes' => DB::raw("TRIM(CONCAT(COALESCE(notes, ''), '\\nRetry submission could not be confirmed. Check SMM Center history before another attempt.'))"),
+                    ]);
+            }
+
+            report($exception);
+
+            return back()->withErrors(['provider' => 'The retry could not be confirmed. Check SMM Center history before taking any further action; the order remains protected against automatic resubmission.']);
+        }
+    }
+
     public function refreshProviderStatus(Order $order, SmmCenterClient $client): RedirectResponse
     {
         if (!$order->provider_order_id || !is_numeric($order->provider_order_id)) {

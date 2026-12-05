@@ -517,4 +517,94 @@ class SmmCenterOrderSubmissionTest extends TestCase
         Http::assertSentCount(1);
     }
 
+
+    public function test_admin_can_retry_a_review_locked_order_after_confirming_supplier_absence(): void
+    {
+        config([
+            'services.smm_center.api_key' => 'test-provider-key',
+            'services.smm_center.base_url' => 'https://smm-center.com',
+        ]);
+        Http::fake(['smm-center.com/api/v2' => Http::response(['order' => 8765432])]);
+
+        $admin = User::factory()->create(['role' => 'admin', 'email_verified_at' => now()]);
+        $order = $this->makeSupplierOrder();
+        $order->update(['provider_status' => 'submission_failed_review_required']);
+
+        $this->actingAs($admin)
+            ->post(route('admin.orders.retry-failed-submission', $order), [
+                'confirm_supplier_absent' => '1',
+            ])
+            ->assertRedirect()
+            ->assertSessionHas('status');
+
+        $this->assertDatabaseHas('orders', [
+            'id' => $order->id,
+            'provider_order_id' => '8765432',
+            'provider_status' => 'Submitted',
+            'status' => 'processing',
+        ]);
+        $this->assertSame(100, WalletTransaction::query()
+            ->where('reference', 'ORDER-' . $order->id)
+            ->where('type', 'order_payment')
+            ->value('amount_kobo'));
+        Http::assertSentCount(1);
+    }
+
+    public function test_admin_retry_requires_explicit_confirmation_of_supplier_absence(): void
+    {
+        Http::fake();
+        $admin = User::factory()->create(['role' => 'admin', 'email_verified_at' => now()]);
+        $order = $this->makeSupplierOrder();
+        $order->update(['provider_status' => 'submission_failed_review_required']);
+
+        $this->actingAs($admin)
+            ->post(route('admin.orders.retry-failed-submission', $order))
+            ->assertRedirect()
+            ->assertSessionHasErrors('confirm_supplier_absent');
+
+        $this->assertNull($order->fresh()->provider_order_id);
+        $this->assertSame('submission_failed_review_required', $order->fresh()->provider_status);
+        Http::assertNothingSent();
+    }
+
+    public function test_admin_retry_cannot_be_used_twice_for_the_same_order(): void
+    {
+        config([
+            'services.smm_center.api_key' => 'test-provider-key',
+            'services.smm_center.base_url' => 'https://smm-center.com',
+        ]);
+        Http::fake(['smm-center.com/api/v2' => Http::response(['order' => 8765432])]);
+
+        $admin = User::factory()->create(['role' => 'admin', 'email_verified_at' => now()]);
+        $order = $this->makeSupplierOrder();
+        $order->update(['provider_status' => 'submission_failed_review_required']);
+
+        $this->actingAs($admin)->post(route('admin.orders.retry-failed-submission', $order), [
+            'confirm_supplier_absent' => '1',
+        ])->assertRedirect()->assertSessionHas('status');
+
+        $this->actingAs($admin)->post(route('admin.orders.retry-failed-submission', $order), [
+            'confirm_supplier_absent' => '1',
+        ])->assertRedirect()->assertSessionHasErrors('provider');
+
+        Http::assertSentCount(1);
+    }
+
+    public function test_customers_cannot_retry_failed_supplier_submissions(): void
+    {
+        Http::fake();
+        $customer = User::factory()->create(['role' => 'customer', 'email_verified_at' => now()]);
+        $order = $this->makeSupplierOrder();
+        $order->update(['provider_status' => 'submission_failed_review_required']);
+
+        $this->actingAs($customer)
+            ->post(route('admin.orders.retry-failed-submission', $order), [
+                'confirm_supplier_absent' => '1',
+            ])
+            ->assertForbidden();
+
+        Http::assertNothingSent();
+    }
+
+
 }

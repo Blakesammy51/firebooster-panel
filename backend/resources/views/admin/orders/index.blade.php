@@ -34,6 +34,15 @@
 @endif
 </div>@endif
 <div class="mt-3 flex flex-wrap gap-2">
+@if ($order->provider_status === 'submission_failed_review_required' && !$order->provider_order_id && $order->status === 'pending')
+<form method="POST" action="{{ route('admin.orders.retry-failed-submission',$order) }}" class="w-full rounded-lg border border-amber-700 bg-amber-950/30 p-3">
+@csrf
+<p class="text-sm font-semibold text-amber-200">Submission needs review</p>
+<p class="mt-1 text-xs text-slate-300">Only retry after checking SMM Center history and confirming this order is absent. This uses the original customer payment and does not charge the wallet again.</p>
+<label class="mt-3 flex items-start gap-2 text-sm text-slate-200"><input type="checkbox" name="confirm_supplier_absent" value="1" required class="mt-1"> I checked SMM Center order history and confirmed this order is absent.</label>
+<button class="mt-3 rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-slate-950">Retry supplier submission</button>
+</form>
+@endif
 @if ($order->provider_order_id)<form method="POST" action="{{ route('admin.orders.refresh-provider-status',$order) }}">@csrf<button class="rounded-lg border border-emerald-500 px-4 py-2 text-sm text-emerald-200">Refresh supplier status</button></form>
 @elseif (!$order->provider_status && in_array($order->status,['pending','processing'],true))<form method="POST" action="{{ route('admin.orders.submit-to-provider',$order) }}">@csrf<button class="rounded-lg bg-violet-600 px-4 py-2 text-sm font-semibold">Submit to SMM Center</button></form>@endif
 </div>
